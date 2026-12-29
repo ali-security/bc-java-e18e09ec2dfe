@@ -26,12 +26,16 @@ import org.bouncycastle.asn1.ASN1Encoding;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.DERNull;
 import org.bouncycastle.asn1.DEROctetString;
+import org.bouncycastle.asn1.ASN1Integer;
+import org.bouncycastle.asn1.cmp.PBMParameter;
 import org.bouncycastle.asn1.crmf.CRMFObjectIdentifiers;
 import org.bouncycastle.asn1.crmf.EncKeyWithID;
 import org.bouncycastle.asn1.crmf.EncryptedValue;
 import org.bouncycastle.asn1.crmf.POPOSigningKey;
+import org.bouncycastle.asn1.iana.IANAObjectIdentifiers;
 import org.bouncycastle.asn1.nist.NISTObjectIdentifiers;
 import org.bouncycastle.asn1.ntt.NTTObjectIdentifiers;
+import org.bouncycastle.asn1.oiw.OIWObjectIdentifiers;
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
 import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
 import org.bouncycastle.asn1.pkcs.RSAESOAEPparams;
@@ -117,6 +121,52 @@ public class AllTests
     public void tearDown()
     {
 
+    }
+
+    public void testPKMACIterationCountCeiling()
+        throws Exception
+    {
+        AlgorithmIdentifier owf = new AlgorithmIdentifier(OIWObjectIdentifiers.idSHA1);
+        AlgorithmIdentifier mac = new AlgorithmIdentifier(IANAObjectIdentifiers.hmacSHA1, DERNull.INSTANCE);
+        byte[] salt = new byte[20];
+
+        // A PKMACBuilder with no explicit ceiling must still reject an attacker-declared iteration
+        // count (from an untrusted CMP PBMParameter) before the iterated hash runs.
+        PBMParameter hostile = new PBMParameter(salt, owf, Integer.MAX_VALUE, mac);
+        try
+        {
+            new PKMACBuilder(new JcePKMACValuesCalculator()).setParameters(hostile);
+            fail("no exception on oversized iteration count");
+        }
+        catch (IllegalArgumentException e)
+        {
+            assertTrue(e.getMessage().startsWith("iteration count exceeds limit"));
+        }
+
+        // A legitimate count is still accepted.
+        PBMParameter benign = new PBMParameter(salt, owf, 1000, mac);
+        new PKMACBuilder(new JcePKMACValuesCalculator()).setParameters(benign);
+
+        // A count that is not positive, or does not fit an int, must be refused too: the iterated hash's
+        // do-while runs about 2^31 times for Integer.MIN_VALUE, which is not above any ceiling.
+        ASN1Integer[] badCounts = new ASN1Integer[]{
+            new ASN1Integer(Integer.MIN_VALUE),
+            new ASN1Integer(-1),
+            new ASN1Integer(0),
+            new ASN1Integer(BigInteger.valueOf(1).shiftLeft(40)) };
+        for (int i = 0; i != badCounts.length; i++)
+        {
+            PBMParameter bad = new PBMParameter(new DEROctetString(salt), owf, badCounts[i], mac);
+            try
+            {
+                new PKMACBuilder(new JcePKMACValuesCalculator()).setParameters(bad);
+                fail("no exception on iteration count " + badCounts[i].getValue());
+            }
+            catch (IllegalArgumentException e)
+            {
+                assertEquals("iteration count out of range", e.getMessage());
+            }
+        }
     }
 
     public void testBasicMessage()
