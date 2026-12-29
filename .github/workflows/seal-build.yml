@@ -1,0 +1,98 @@
+name: seal-build
+
+# Build-and-pack only: the test suite runs on Travis (.travis.yml). This job reproduces the
+# published bcpkix-jdk15on jar the way upstream's release scripts do: `build15+` (Ant,
+# source/target 1.5 compiled on JDK 8u292 — the JDK named in the public jar's manifest), then
+# the pkix branch of add_module.sh (module-info.class compiled with JDK 9 and grafted in as a
+# multi-release META-INF/versions/9 entry with JDK 11's jar tool), with bnd.sh restoring the
+# OSGi headers at the same point add_module.sh calls it. add_module.sh itself is not run
+# because it hardcodes the release machine's JDK paths and ends with BC's private
+# bcsign-oracle tool, which is not in the repository.
+on:
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JDKs and Ant
+        id: tools
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-tools
+          key: seal-tools-jdk8u292b10-jdk9_181-jdk11.0.11_9-ant1.10.14-v2
+
+      - name: Download JDK 8u292, JDK 9+181, JDK 11.0.11+9 and Ant 1.10.14
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          T="$HOME/seal-tools"
+          mkdir -p "$T"
+          fetch() {
+            stage="$RUNNER_TEMP/stage-$1"
+            mkdir -p "$stage"
+            curl -sSLf "$2" | tar xz -C "$stage"
+            home=$(dirname "$(dirname "$(find "$stage" -type f -path "*/bin/$3" | sort | head -1)")")
+            mv "$home" "$T/$1"
+            "$T/$1/bin/$3" -version
+          }
+          fetch jdk8 https://github.com/AdoptOpenJDK/openjdk8-binaries/releases/download/jdk8u292-b10/OpenJDK8U-jdk_x64_linux_hotspot_8u292b10.tar.gz javac
+          fetch jdk9 https://github.com/AdoptOpenJDK/openjdk9-binaries/releases/download/jdk-9%2B181/OpenJDK9U-jdk_x64_linux_hotspot_9_181.tar.gz javac
+          fetch jdk11 https://github.com/AdoptOpenJDK/openjdk11-binaries/releases/download/jdk-11.0.11%2B9/OpenJDK11U-jdk_x64_linux_hotspot_11.0.11_9.tar.gz javac
+          # Verify the Ant archive against Apache's published SHA-512, and point ANT_HOME at it:
+          # the runner image exports ANT_HOME (its own Ant 1.10.15), which the ant launcher
+          # would otherwise run instead of this copy.
+          curl -sSLf --retry 5 --retry-delay 15 --retry-all-errors --connect-timeout 60 -o "$RUNNER_TEMP/ant.tar.gz" https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.14-bin.tar.gz
+          echo "4e74b382dd8271f9eac9fef69ba94751fb8a8356dbd995c4d642f2dad33de77bd37d4001d6c8f4f0ef6789529754968f0c1b6376668033c8904c6ec84543332a  $RUNNER_TEMP/ant.tar.gz" | sha512sum -c -
+          tar xzf "$RUNNER_TEMP/ant.tar.gz" -C "$T"
+          mv "$T/apache-ant-1.10.14" "$T/ant"
+          ANT_HOME="$T/ant" "$T/ant/bin/ant" -version
+
+      - name: Build jars with build15+ (Ant, JDK 8)
+        run: |
+          export JDKPATH="$HOME/seal-tools/jdk8"
+          export ANT_HOME="$HOME/seal-tools/ant"
+          export PATH="$ANT_HOME/bin:$PATH"
+          ant -version | grep -q "version 1.10.14 " || { ant -version; echo "expected Ant 1.10.14"; exit 1; }
+          sh ./build15+
+          ls -l build/artifacts/jdk1.5/jars/
+
+      - name: Add the Java 9 module-info (pkix branch of add_module.sh)
+        run: |
+          J9="$HOME/seal-tools/jdk9"
+          J11="$HOME/seal-tools/jdk11"
+          JARS="$PWD/build/artifacts/jdk1.5/jars"
+          jarName=$(cd "$JARS" && ls bcpkix-jdk15on-*.jar)
+          provJar=$(ls "$JARS"/bcprov-jdk15on-*.jar)
+          utilJar=$(ls "$JARS"/bcutil-jdk15on-*.jar)
+          rm -rf module.tmp
+          mkdir -p module.tmp/v5 module.tmp/versions/v9 module.tmp/versions/v11
+          (cd module.tmp/v5 && "$J9/bin/jar" xf "$JARS/$jarName")
+          "$J9/bin/javac" -target 1.9 --module-path "$provJar:$utilJar" -classpath module.tmp/v5 -d module.tmp/v9 $(find pkix/src/main/jdk1.9 -name "*.java") -sourcepath pkix/src/main/jdk1.9:pkix/src/main/java
+          cd module.tmp
+          extras=$("$J11/bin/jar" cf "$jarName" -C v5 . --release 9 -C v9 . 2>&1 | sed -n -e 's/^Warning: entry \(.*\) contains.*$/\1/p')
+          for f in $extras; do
+            rm "v9/${f#META-INF/versions/9}"
+          done
+          (cd .. && JAVA="$HOME/seal-tools/jdk8/bin/java" sh ./bnd.sh "$JARS/$jarName")
+          cp "$JARS/$jarName" "$jarName"
+          "$J11/bin/jar" uf "$jarName" --release 9 -C v9 .
+          cp "$jarName" "$JARS/$jarName"
+
+      - name: Stage the release jar under its Maven name
+        run: |
+          mkdir -p seal-dist
+          cp build/artifacts/jdk1.5/jars/bcpkix-jdk15on-170.jar seal-dist/bcpkix-jdk15on-1.70.jar
+          unzip -l seal-dist/bcpkix-jdk15on-1.70.jar | tail -1
+          unzip -l seal-dist/bcpkix-jdk15on-1.70.jar | grep META-INF/versions
+          for h in Bundle-SymbolicName Bundle-Version Export-Package Import-Package; do
+            unzip -p seal-dist/bcpkix-jdk15on-1.70.jar META-INF/MANIFEST.MF | grep -q "^$h: " || { echo "missing OSGi header $h"; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bcpkix-jdk15on-1.70
+          path: seal-dist/*.jar
+          if-no-files-found: error

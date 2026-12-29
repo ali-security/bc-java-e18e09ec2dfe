@@ -1,0 +1,43 @@
+// Gradle init script used by .travis.yml: turns on per-test result lines and prints a
+// per-module and overall pass/fail/skip summary (with every skipped test named) as the
+// last output of the build, so the Travis log states how many tests ran and passed.
+def moduleResults = [:]
+def skippedTests = []
+
+allprojects {
+    tasks.withType(Test).configureEach { t ->
+        t.testLogging {
+            events "passed", "skipped", "failed"
+            exceptionFormat "full"
+        }
+        t.afterTest { desc, result ->
+            if (result.resultType == TestResult.ResultType.SKIPPED) {
+                skippedTests << "${t.path} ${desc.className}.${desc.name}"
+            }
+        }
+        t.afterSuite { desc, result ->
+            if (desc.parent == null) {
+                moduleResults[t.path] = result
+            }
+        }
+    }
+}
+
+gradle.buildFinished { buildResult ->
+    long total = 0, passed = 0, failed = 0, skipped = 0
+    println ""
+    println "==================== SEAL TEST SUMMARY ===================="
+    moduleResults.keySet().sort().each { path ->
+        def r = moduleResults[path]
+        total += r.testCount; passed += r.successfulTestCount
+        failed += r.failedTestCount; skipped += r.skippedTestCount
+        println "${path}: ${r.resultType} - ${r.testCount} tests, ${r.successfulTestCount} passed, ${r.failedTestCount} failed, ${r.skippedTestCount} skipped"
+    }
+    println "TOTAL: ${moduleResults.size()} test tasks, ${total} tests, ${passed} passed, ${failed} failed, ${skipped} skipped"
+    if (skippedTests.isEmpty()) {
+        println "Skipped tests: none"
+    } else {
+        skippedTests.each { println "SKIPPED: ${it} (skipped by the test runner)" }
+    }
+    println "==========================================================="
+}

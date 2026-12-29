@@ -1,3 +1,13 @@
 language: java
 jdk:
   - openjdk8
+# Sealed build: upstream relied on Travis's default Gradle phases (`gradle assemble` +
+# `gradle check`) with whatever Gradle the image ships. `check` also runs the checkstyle and
+# io.spring.nohttp gates, so run the `test` task directly with a pinned Gradle 7.1.1 instead;
+# --continue lets every module's suite run even if an earlier one fails, and the init script
+# prints per-test results plus a pass/fail/skip summary at the end of the log.
+install:
+  - curl -sSLf -o $HOME/gradle-7.1.1-bin.zip https://services.gradle.org/distributions/gradle-7.1.1-bin.zip
+  - unzip -q -o $HOME/gradle-7.1.1-bin.zip -d $HOME
+script:
+  - $HOME/gradle-7.1.1/bin/gradle --no-daemon --console=plain --continue -I .travis/seal-test-report.gradle test
